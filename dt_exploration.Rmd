@@ -1,0 +1,269 @@
+---
+title: "Tree-Based Methods for Finishing Position"
+output: html_document
+date: "2026-11-28"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Data Loading
+
+As in `initial_analysis.Rmd`, the data is opened lazily with arrow using an explicit schema, because the schema arrow infers from the first file fails on later files. Arrow is needed as the combined dataset with all years is too large to fit in memory, so at any given time only needed data is fetched from memory.
+
+```{r}
+library(arrow)
+library(dplyr)
+library(rpart)
+library(ggplot2)
+
+ds <- open_dataset("./KeibaFull", format = "csv")
+sch <- ds$schema
+for (nm in c("runners", "post", "final")) sch[[nm]] <- field(nm, utf8())
+sch[["bracket"]] <- field("bracket", float64())
+
+full_data <- open_dataset("./KeibaFull", format = "csv", schema = sch, skip = 1) %>%
+  mutate(race_year = year(date),
+         cohort = as.integer(substr(as.character(id), 1, 4)))
+```
+
+## Finishing Position Labels
+
+The `final` column holds each horse's finishing position. It is not described in `KeibaReference.txt`, but it agrees with the documented columns: only horses with `final == 1` have a runner-up name in parentheses in `winner_(runner_up)`, only they have a negative `margin`, and finish times never get faster as `final` increases. Besides positions, it contains these codes:
+
+| `final` | Meaning | Handling |
+|----|----|----|
+| `1`–`20` | Finishing position (repeats within a race are dead heats) | Used as is |
+| `NR`, blank | Did not start (no odds) | Dropped |
+| `DNF` | Started but did not finish | Placed last (`runners`) |
+| `5(DQ)` | Demoted; the number is the official placing | Number used |
+| `DQ` | Ran but was disqualified, so no placing | Placed last (`runners`) |
+| `8()` | Position with an empty marker (27 rows; the marker text was likely lost when scraped) | Number used |
+
+`runners` is blank for 105 rows, all overseas races. For those, `label_pos_norm` is missing.
+
+The target is the finishing position itself, `label_pos`. We also keep `label_pos_norm`, the position scaled by field size, `(pos - 1) / (runners - 1)`, from 0 (won) to 1 (last), which makes 5th of 6 and 5th of 18 comparable.
+
+```{r}
+labelled <- full_data %>%
+  filter(!final %in% c("NR", "")) %>%
+  mutate(
+    runners_n = as.integer(as.numeric(if_else(runners == "", NA_character_, runners))),
+    finish_status = case_when(
+      grepl("^[0-9]+$", final)         ~ "finished",
+      grepl("^[0-9]+\\(DQ\\)$", final) ~ "demoted",
+      grepl("^[0-9]+\\(\\)$", final)   ~ "empty_marker",
+      final == "DNF"                   ~ "did_not_finish",
+      final == "DQ"                    ~ "disqualified"
+    ),
+    placing = as.integer(if_else(grepl("^[0-9]+(\\(DQ\\)|\\(\\))?$", final),
+                                 sub("\\(.*\\)$", "", final), NA_character_)),
+    label_pos = coalesce(placing, runners_n),
+    label_pos_norm = if_else(runners_n > 1L,
+                             (label_pos - 1) / (runners_n - 1), NA_real_)
+  )
+```
+
+### Label checks
+
+Every non-starter has been removed, so each remaining row should fall into one of the five statuses, with no `NA`.
+
+```{r}
+labelled %>%
+  count(finish_status) %>%
+  collect()
+```
+
+A placing larger than the field size, or a missing scaled position, would point to a parsing problem or a bad `runners` value.
+
+```{r}
+labelled %>%
+  summarise(rows = n(),
+            missing_status = sum(as.integer(is.na(finish_status))),
+            missing_pos = sum(as.integer(is.na(label_pos))),
+            pos_above_runners = sum(as.integer(label_pos > runners_n), na.rm = TRUE),
+            missing_pos_norm = sum(as.integer(is.na(label_pos_norm)))) %>%
+  collect()
+```
+
+## Columns Excluded From the Features
+
+These columns are only known after the race finishes. A tree given any of them would "predict" the finishing position almost perfectly, so they must never be used as features. `winner_(runner_up)` gives away a win through its parentheses alone. `final` and `placing` are the source of the labels. `video` and `weather` are always empty.
+
+`odds` and `fav` are known before the race, so they can be used. Note that they are the final odds at post time.
+
+```{r}
+outcome_cols <- c("final", "placing", "time", "margin", "L3F", "F3F_L3F_leader",
+                  "pos_at_bends", "prize", "winner_(runner_up)")
+empty_cols <- c("video", "weather")
+label_cols <- c("label_pos", "label_pos_norm")
+```
+
+## Modelling Data
+
+We model JRA races only. For about three quarters of the 1998–2016 rows, mostly local (NAR) races, `location`, `race_grade` and `race_name` are blank and there is no prize, so most course and race-class features would be missing. JRA races have every feature filled in. We also keep to the complete race years (1998–2016) and drop the few rows with no odds.
+
+The features below are all known before the race starts:
+
+| Feature | Built from |
+|----|----|
+| `odds`, `fav` | Final win odds and favourite rank at post time |
+| `runners_n`, `post`, `bracket` | Field size and starting position |
+| `jockey_weight` | Weight carried (kg) |
+| `horse_weight_kg`, `horse_weight_change` | `horse_weight`, e.g. `498(+4)` |
+| `age` | Race year minus birth year (`cohort`) |
+| `month`, `race_num` | Race date and race number on the card |
+| `surface`, `distance` | `track`, e.g. `T1600` is turf, 1600 m (`J` is jumps) |
+| `going`, `location` | As given |
+| `race_class` | `race_grade` when filled in, otherwise Debut, Maiden or ALW (n Win) from `race_name` |
+| `jockey` | Jockeys with fewer than 1,000 rides grouped into `Other` |
+
+The data is split by time: races from 1998–2013 are used for training and 2014–2016 for testing, so the test set is "future" races the model has never seen.
+
+```{r}
+num <- function(x) suppressWarnings(as.numeric(x))
+
+model_data <- labelled %>%
+  filter(location != "", odds > 0, race_year >= 1998L, race_year <= 2016L) %>%
+  select(race_year, date, cohort, location, race_num, race_name, race_grade, fav,
+         jockey, jockey_weight, odds, runners_n, bracket, post, track, going,
+         horse_weight, label_pos) %>%
+  collect() %>%
+  mutate(
+    age = race_year - cohort,
+    month = as.integer(format(date, "%m")),
+    race_num = num(sub("R$", "", race_num)),
+    post = num(post),
+    surface = factor(substr(track, 1, 1)),
+    distance = num(substr(track, 2, 5)),
+    going = factor(na_if(going, "")),
+    location = factor(location),
+    horse_weight_kg = num(sub("\\(.*$", "", horse_weight)),
+    horse_weight_change = num(if_else(grepl("\\([-+]?[0-9]+\\)", horse_weight),
+                                      sub("^.*\\(([-+]?[0-9]+)\\).*$", "\\1", horse_weight),
+                                      NA_character_)),
+    race_grade = trimws(race_grade),
+    race_class = factor(case_when(
+      race_grade != ""                    ~ race_grade,
+      grepl("DBT", race_name)             ~ "Debut",
+      grepl("MDN", race_name)             ~ "Maiden",
+      grepl("ALW \\(1 Win\\)", race_name) ~ "ALW (1 Win)",
+      grepl("ALW \\(2 Win\\)", race_name) ~ "ALW (2 Win)",
+      grepl("ALW \\(3 Win\\)", race_name) ~ "ALW (3 Win)",
+      TRUE                                ~ "Other")),
+    jockey = forcats::fct_lump_min(na_if(jockey, ""), min = 1000, other_level = "Other")
+  ) %>%
+  select(race_year, label_pos, odds, fav, runners_n, post, bracket, jockey_weight,
+         horse_weight_kg, horse_weight_change, age, month, race_num, surface,
+         distance, going, location, race_class, jockey)
+
+train <- model_data %>% filter(race_year <= 2013) %>% select(-race_year)
+test  <- model_data %>% filter(race_year >= 2014) %>% select(-race_year)
+c(train = nrow(train), test = nrow(test))
+```
+
+## A Fully Grown Decision Tree
+
+A regression tree is grown on `label_pos` with no stopping rule: no complexity penalty (`cp = 0`), and a node is split whenever it holds at least two horses (`minsplit = 2`, `minbucket = 1`). A depth of 30 is the deepest rpart allows. Competitor and surrogate splits are turned off because only the primary split at each node is used, and they slow the fit down a lot.
+
+On the full training set this takes about 7 minutes and around 2.5 GB of memory, so the chunk is cached and only re-runs when its code changes.
+
+```{r full-tree, cache = TRUE}
+full_tree <- rpart(label_pos ~ ., data = train, method = "anova",
+                   control = rpart.control(cp = 0, minsplit = 2, minbucket = 1, xval = 0,
+                                           maxdepth = 30, maxcompete = 0, maxsurrogate = 0))
+
+tree_nodes <- full_tree$frame %>%
+  mutate(node = as.numeric(rownames(full_tree$frame)),
+         depth = floor(log2(node)))
+c(nodes = nrow(tree_nodes),
+  leaves = sum(tree_nodes$var == "<leaf>"),
+  max_depth = max(tree_nodes$depth))
+```
+
+### The top of the tree
+
+The fully grown tree has hundreds of thousands of leaves, far too many to draw. rpart picks each split greedily, so the first few levels are exactly the splits a shallow tree would make. We cut the tree at depth 3 and plot that. Each node shows the average finishing position of the training horses in it and how many horses it holds.
+
+```{r, fig.width = 10, fig.height = 5}
+plot_depth <- 3
+full_tree_top <- snip.rpart(
+  full_tree,
+  toss = tree_nodes$node[tree_nodes$var != "<leaf>" & tree_nodes$depth == plot_depth]
+)
+plot(full_tree_top, uniform = TRUE, margin = 0.08, branch = 0.6)
+text(full_tree_top, use.n = TRUE, pretty = 0, cex = 1, digits = 3)
+```
+
+### Split-based feature importance
+
+Each split lowers the squared error of the node it splits. Adding up that drop for every split on a feature gives the feature's importance. Only primary splits are counted. rpart's own `variable.importance` also credits surrogate splits, which this tree does not have.
+
+A fully grown tree keeps splitting until it fits the training data perfectly, so much of its total error reduction is fitting noise deep in the tree. Numeric features with many distinct values, such as `odds` and `horse_weight_kg`, can absorb a lot of that noise. To show this, importance is computed both over the whole tree and over the top four levels only, where the splits are driven by real patterns.
+
+```{r}
+node_dev <- setNames(tree_nodes$dev, tree_nodes$node)
+
+split_gain <- tree_nodes %>%
+  filter(var != "<leaf>") %>%
+  mutate(gain = dev - node_dev[as.character(2 * node)] - node_dev[as.character(2 * node + 1)])
+
+importance <- bind_rows(
+  split_gain %>% mutate(scope = "Fully grown tree"),
+  split_gain %>% filter(depth < 4) %>% mutate(scope = "Top 4 levels")
+) %>%
+  group_by(scope, feature = as.character(var)) %>%
+  summarise(splits = n(), gain = sum(gain), .groups = "drop_last") %>%
+  mutate(gain_share = gain / sum(gain)) %>%
+  ungroup()
+
+importance %>%
+  select(scope, feature, splits, gain_share) %>%
+  tidyr::pivot_wider(names_from = scope, values_from = c(splits, gain_share),
+                     values_fill = 0) %>%
+  arrange(desc(`gain_share_Fully grown tree`))
+```
+
+```{r, fig.width = 8, fig.height = 6}
+feature_order <- importance %>%
+  filter(scope == "Fully grown tree") %>%
+  arrange(gain_share) %>%
+  pull(feature)
+
+ggplot(importance, aes(gain_share, factor(feature, levels = feature_order), fill = scope)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  scale_x_continuous(labels = scales::label_percent(), expand = expansion(mult = c(0, 0.05))) +
+  scale_fill_manual(values = c("Fully grown tree" = "#2a78d6", "Top 4 levels" = "#eb6834"),
+                    name = NULL) +
+  labs(title = "Share of squared-error reduction from each feature's splits",
+       subtitle = "Primary splits only, regression tree on finishing position",
+       x = "Share of total error reduction", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(colour = "#e1e0d9", linewidth = 0.3),
+        axis.text = element_text(colour = "#52514e"),
+        plot.title = element_text(colour = "#0b0b0b", face = "bold"),
+        plot.subtitle = element_text(colour = "#52514e"),
+        plot.title.position = "plot",
+        legend.position = "top", legend.justification = "left")
+```
+
+### How well does it predict?
+
+A fully grown tree fits its training data almost perfectly, but those tiny leaves rarely carry over to new races. Below, the test error (2014–2016) is compared with the depth-3 view plotted above and with always guessing the training-set average position.
+
+```{r}
+rmse <- function(pred, actual) sqrt(mean((pred - actual)^2))
+
+tibble(
+  model = c("Training-set average", "Tree cut at depth 3", "Fully grown tree"),
+  train_rmse = c(rmse(mean(train$label_pos), train$label_pos),
+                 rmse(predict(full_tree_top, train), train$label_pos),
+                 rmse(predict(full_tree, train), train$label_pos)),
+  test_rmse = c(rmse(mean(train$label_pos), test$label_pos),
+                rmse(predict(full_tree_top, test), test$label_pos),
+                rmse(predict(full_tree, test), test$label_pos))
+)
+```
