@@ -1,0 +1,561 @@
+---
+title: "Tree-Based Methods for Finishing Position"
+output: html_document
+date: "2026-11-28"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Data Loading
+
+As in `initial_analysis.Rmd`, the data is opened lazily with arrow using an explicit schema, because the schema arrow infers from the first file fails on later files. Arrow is needed as the combined dataset with all years is too large to fit in memory, so at any given time only needed data is fetched from memory.
+
+```{r}
+library(arrow)
+library(dplyr)
+library(rpart)
+library(rpart.plot)
+library(ranger)
+library(xgboost)
+library(ggplot2)
+
+ds <- open_dataset("./KeibaFull", format = "csv")
+sch <- ds$schema
+for (nm in c("runners", "post", "final")) sch[[nm]] <- field(nm, utf8())
+sch[["bracket"]] <- field("bracket", float64())
+
+full_data <- open_dataset("./KeibaFull", format = "csv", schema = sch, skip = 1) %>%
+  mutate(race_year = year(date),
+         cohort = as.integer(substr(as.character(id), 1, 4)))
+```
+
+## Finishing Position Labels
+
+The `final` column holds each horse's finishing position. It is not described in `KeibaReference.txt`, but it agrees with the documented columns: only horses with `final == 1` have a runner-up name in parentheses in `winner_(runner_up)`, only they have a negative `margin`, and finish times never get faster as `final` increases. Besides positions, it contains these codes:
+
+| `final` | Meaning | Handling |
+|----|----|----|
+| `1`–`20` | Finishing position (repeats within a race are dead heats) | Used as is |
+| `NR`, blank | Did not start (no odds) | Dropped |
+| `DNF` | Started but did not finish | Placed last (`runners`) |
+| `5(DQ)` | Demoted; the number is the official placing | Number used |
+| `DQ` | Ran but was disqualified, so no placing | Placed last (`runners`) |
+| `8()` | Position with an empty marker (27 rows; the marker text was likely lost when scraped) | Number used |
+
+`runners` is blank for 105 rows, all overseas races. For those, `label_pos_norm` is missing.
+
+The target is the finishing position itself, `label_pos`. We also keep `label_pos_norm`, the position scaled by field size, `(pos - 1) / (runners - 1)`, from 0 (won) to 1 (last), which makes 5th of 6 and 5th of 18 comparable.
+
+```{r}
+labelled <- full_data %>%
+  filter(!final %in% c("NR", "")) %>%
+  mutate(
+    runners_n = as.integer(as.numeric(if_else(runners == "", NA_character_, runners))),
+    finish_status = case_when(
+      grepl("^[0-9]+$", final)         ~ "finished",
+      grepl("^[0-9]+\\(DQ\\)$", final) ~ "demoted",
+      grepl("^[0-9]+\\(\\)$", final)   ~ "empty_marker",
+      final == "DNF"                   ~ "did_not_finish",
+      final == "DQ"                    ~ "disqualified"
+    ),
+    placing = as.integer(if_else(grepl("^[0-9]+(\\(DQ\\)|\\(\\))?$", final),
+                                 sub("\\(.*\\)$", "", final), NA_character_)),
+    label_pos = coalesce(placing, runners_n),
+    label_pos_norm = if_else(runners_n > 1L,
+                             (label_pos - 1) / (runners_n - 1), NA_real_)
+  )
+```
+
+### Label checks
+
+Every non-starter has been removed, so each remaining row should fall into one of the five statuses, with no `NA`.
+
+```{r}
+labelled %>%
+  count(finish_status) %>%
+  collect()
+```
+
+A placing larger than the field size, or a missing scaled position, would point to a parsing problem or a bad `runners` value.
+
+```{r}
+labelled %>%
+  summarise(rows = n(),
+            missing_status = sum(as.integer(is.na(finish_status))),
+            missing_pos = sum(as.integer(is.na(label_pos))),
+            pos_above_runners = sum(as.integer(label_pos > runners_n), na.rm = TRUE),
+            missing_pos_norm = sum(as.integer(is.na(label_pos_norm)))) %>%
+  collect()
+```
+
+## Columns Excluded From the Features
+
+These columns are only known after the race finishes. A tree given any of them would "predict" the finishing position almost perfectly, so they must never be used as features. `winner_(runner_up)` gives away a win through its parentheses alone. `final` and `placing` are the source of the labels. `video` and `weather` are always empty.
+
+`odds` and `fav` are known before the race, so they can be used. Note that they are the final odds at post time.
+
+```{r}
+outcome_cols <- c("final", "placing", "time", "margin", "L3F", "F3F_L3F_leader",
+                  "pos_at_bends", "prize", "winner_(runner_up)")
+empty_cols <- c("video", "weather")
+label_cols <- c("label_pos", "label_pos_norm")
+```
+
+## Modelling Data
+
+We model JRA races only. For about three quarters of the 1998–2016 rows, mostly local (NAR) races, `location`, `race_grade` and `race_name` are blank and there is no prize, so most course and race-class features would be missing. JRA races have every feature filled in. We also keep to the complete race years (1998–2016) and drop the few rows with no odds.
+
+The features below are all known before the race starts:
+
+| Feature | Built from |
+|----|----|
+| `odds`, `fav` | Final win odds and favourite rank at post time |
+| `runners_n`, `post`, `bracket` | Field size and starting position |
+| `jockey_weight` | Weight carried (kg) |
+| `horse_weight_kg`, `horse_weight_change` | `horse_weight`, e.g. `498(+4)` |
+| `age` | Race year minus birth year (`cohort`) |
+| `month`, `race_num` | Race date and race number on the card |
+| `surface`, `distance` | `track`, e.g. `T1600` is turf, 1600 m (`J` is jumps) |
+| `going`, `location` | As given |
+| `race_class` | `race_grade` when filled in, otherwise Debut, Maiden or ALW (n Win) from `race_name` |
+| `jockey` | Jockeys with fewer than 1,000 rides grouped into `Other` |
+
+The data is split by time: races from 1998–2013 are used for training and 2014–2016 for testing, so the test set is "future" races the model has never seen.
+
+```{r}
+num <- function(x) suppressWarnings(as.numeric(x))
+
+model_data <- labelled %>%
+  filter(location != "", odds > 0, race_year >= 1998L, race_year <= 2016L) %>%
+  select(race_year, date, cohort, location, race_num, race_name, race_grade, fav,
+         jockey, jockey_weight, odds, runners_n, bracket, post, track, going,
+         horse_weight, label_pos) %>%
+  collect() %>%
+  mutate(
+    age = race_year - cohort,
+    month = as.integer(format(date, "%m")),
+    race_num = num(sub("R$", "", race_num)),
+    post = num(post),
+    surface = factor(substr(track, 1, 1)),
+    distance = num(substr(track, 2, 5)),
+    going = factor(na_if(going, "")),
+    location = factor(location),
+    horse_weight_kg = num(sub("\\(.*$", "", horse_weight)),
+    horse_weight_change = num(if_else(grepl("\\([-+]?[0-9]+\\)", horse_weight),
+                                      sub("^.*\\(([-+]?[0-9]+)\\).*$", "\\1", horse_weight),
+                                      NA_character_)),
+    race_grade = trimws(race_grade),
+    race_class = factor(case_when(
+      race_grade != ""                    ~ race_grade,
+      grepl("DBT", race_name)             ~ "Debut",
+      grepl("MDN", race_name)             ~ "Maiden",
+      grepl("ALW \\(1 Win\\)", race_name) ~ "ALW (1 Win)",
+      grepl("ALW \\(2 Win\\)", race_name) ~ "ALW (2 Win)",
+      grepl("ALW \\(3 Win\\)", race_name) ~ "ALW (3 Win)",
+      TRUE                                ~ "Other")),
+    jockey = forcats::fct_lump_min(na_if(jockey, ""), min = 1000, other_level = "Other")
+  ) %>%
+  select(race_year, label_pos, odds, fav, runners_n, post, bracket, jockey_weight,
+         horse_weight_kg, horse_weight_change, age, month, race_num, surface,
+         distance, going, location, race_class, jockey)
+
+train <- model_data %>% filter(race_year <= 2013) %>% select(-race_year)
+test  <- model_data %>% filter(race_year >= 2014) %>% select(-race_year)
+c(train = nrow(train), test = nrow(test))
+```
+
+## A Fully Grown Decision Tree
+
+A regression tree is grown on `label_pos` with no stopping rule: no complexity penalty (`cp = 0`), and a node is split whenever it holds at least two horses (`minsplit = 2`, `minbucket = 1`). A depth of 30 is the deepest rpart allows. Competitor and surrogate splits are turned off because only the primary split at each node is used, and they slow the fit down a lot.
+
+On the full training set this takes about 7 minutes and around 2.5 GB of memory, so the chunk is cached and only re-runs when its code changes.
+
+```{r full-tree, cache = TRUE}
+full_tree <- rpart(label_pos ~ ., data = train, method = "anova",
+                   control = rpart.control(cp = 0, minsplit = 2, minbucket = 1, xval = 0,
+                                           maxdepth = 30, maxcompete = 0, maxsurrogate = 0))
+
+tree_nodes <- full_tree$frame %>%
+  mutate(node = as.numeric(rownames(full_tree$frame)),
+         depth = floor(log2(node)))
+c(nodes = nrow(tree_nodes),
+  leaves = sum(tree_nodes$var == "<leaf>"),
+  max_depth = max(tree_nodes$depth))
+```
+
+### The top of the tree
+
+The fully grown tree has hundreds of thousands of leaves, far too many to draw. rpart picks each split greedily, so the first few levels are exactly the splits a shallow tree would make. We cut the tree at depth 3 and plot that with `rpart.plot`. Each node shows the average finishing position of the training horses in it, how many horses it holds and their share of the training set. Darker boxes mean a worse average finish. Horses that meet a node's split condition go left ("yes").
+
+The helper functions below are shared by both trees in this notebook. `tree_node_table()` lists the nodes with their depth, `top_of_tree()` cuts a tree at a given depth, `plot_tree()` draws it with `rpart.plot`, `predict_tree()` gives the same predictions as `predict()` much faster, `split_importance()` adds up each feature's error reduction, and `plot_importance()` draws it.
+
+```{r}
+tree_node_table <- function(tree) {
+  tree$frame %>%
+    mutate(node = as.numeric(rownames(tree$frame)),
+           depth = floor(log2(node)))
+}
+
+top_of_tree <- function(tree, nodes, depth) {
+  snip.rpart(tree, toss = nodes$node[nodes$var != "<leaf>" & nodes$depth == depth])
+}
+
+# Squared-error reduction of each primary split, summed by feature, over the
+# whole tree and over the top `top_levels` levels.
+split_importance <- function(nodes, top_levels = 4) {
+  node_dev <- setNames(nodes$dev, nodes$node)
+  split_gain <- nodes %>%
+    filter(var != "<leaf>") %>%
+    mutate(gain = dev - node_dev[as.character(2 * node)] -
+             node_dev[as.character(2 * node + 1)])
+  bind_rows(
+    split_gain %>% mutate(scope = "Fully grown tree"),
+    split_gain %>% filter(depth < top_levels) %>%
+      mutate(scope = paste("Top", top_levels, "levels"))
+  ) %>%
+    group_by(scope, feature = as.character(var)) %>%
+    summarise(splits = n(), gain = sum(gain), .groups = "drop_last") %>%
+    mutate(gain_share = gain / sum(gain)) %>%
+    ungroup()
+}
+
+# Same predictions as predict.rpart(), but much faster on very large trees:
+# predict.rpart slows down as the number of nodes grows (about 2 ms per row on
+# these 900,000-node trees), so this sends all rows down the tree together, one
+# level at a time. A row that cannot use a split (a missing value, or a jockey
+# never seen at that node) follows the side most training horses went, and
+# stops at that node when both sides held the same number, as rpart does.
+predict_tree <- function(tree, newdata) {
+  fr <- tree$frame
+  node_id <- as.numeric(rownames(fr))
+  is_leaf <- fr$var == "<leaf>"
+  internal <- which(!is_leaf)
+  # rpart stores each node's primary split followed by any competitor and
+  # surrogate splits, so step over those to find each primary split.
+  split_rows <- 1 + fr$ncompete[internal] + fr$nsurrogate[internal]
+  primary <- integer(nrow(fr))
+  primary[internal] <- cumsum(c(1, head(split_rows, -1)))
+  left <- match(2 * node_id, node_id)
+  right <- match(2 * node_id + 1, node_id)
+  majority_left <- ifelse(fr$n[left] == fr$n[right], NA, fr$n[left] > fr$n[right])
+  xlevels <- attr(tree, "xlevels")
+
+  current <- rep(1L, nrow(newdata))
+  moving <- !is_leaf[current]
+  while (any(moving)) {
+    active <- which(moving)
+    at <- current[active]
+    split <- tree$splits[primary[at], , drop = FALSE]
+    vars <- as.character(fr$var[at])
+    go_left <- rep(NA, length(active))
+    for (v in unique(vars)) {
+      i <- which(vars == v)
+      x <- newdata[[v]][active[i]]
+      if (v %in% names(xlevels)) {
+        # csplit: 1 = level goes left, 3 = right, 2 = level not seen at node
+        direction <- tree$csplit[cbind(split[i, "index"], match(as.character(x), xlevels[[v]]))]
+        go_left[i] <- ifelse(direction == 2, NA, direction == 1)
+      } else {
+        go_left[i] <- ifelse(split[i, "ncat"] < 0, x < split[i, "index"], x >= split[i, "index"])
+      }
+    }
+    go_left[is.na(go_left)] <- majority_left[at][is.na(go_left)]
+    stuck <- is.na(go_left)
+    current[active[!stuck]] <- ifelse(go_left[!stuck], left[at[!stuck]], right[at[!stuck]])
+    moving[active[stuck]] <- FALSE
+    moving[active[!stuck]] <- !is_leaf[current[active[!stuck]]]
+  }
+  fr$yval[current]
+}
+
+importance_table <- function(importance) {
+  importance %>%
+    select(scope, feature, splits, gain_share) %>%
+    tidyr::pivot_wider(names_from = scope, values_from = c(splits, gain_share),
+                       values_fill = 0) %>%
+    arrange(desc(`gain_share_Fully grown tree`))
+}
+
+plot_importance <- function(importance, subtitle) {
+  feature_order <- importance %>%
+    filter(scope == "Fully grown tree") %>%
+    arrange(gain_share) %>%
+    pull(feature)
+  ggplot(importance, aes(gain_share, factor(feature, levels = feature_order), fill = scope)) +
+    geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+    scale_x_continuous(labels = scales::label_percent(),
+                       expand = expansion(mult = c(0, 0.05))) +
+    scale_fill_manual(values = c("Fully grown tree" = "#2a78d6", "Top 4 levels" = "#eb6834"),
+                      name = NULL) +
+    labs(title = "Share of squared-error reduction from each feature's splits",
+         subtitle = subtitle, x = "Share of total error reduction", y = NULL) +
+    theme_minimal(base_size = 12) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major.y = element_blank(),
+          panel.grid.major.x = element_line(colour = "#e1e0d9", linewidth = 0.3),
+          axis.text = element_text(colour = "#52514e"),
+          plot.title = element_text(colour = "#0b0b0b", face = "bold"),
+          plot.subtitle = element_text(colour = "#52514e"),
+          plot.title.position = "plot",
+          legend.position = "top", legend.justification = "left")
+}
+
+# rpart.plot lists every level in a factor split, which is unreadable for
+# `jockey`, so long factor splits are shortened to "jockey in k of n"
+# (the k levels go left, down the "yes" branch).
+shorten_factor_splits <- function(x, labs, digits, varlen, faclen) {
+  long <- grepl("=", labs) & nchar(labs) > 30
+  vars <- sub("\\s*=.*$", "", labs)
+  n_in <- lengths(strsplit(sub("^[^=]*=\\s*", "", labs), ","))
+  n_lev <- vapply(vars, function(v) length(attr(x, "xlevels")[[v]]), integer(1))
+  labs[long] <- sprintf("%s in %d of %d", vars[long], n_in[long], n_lev[long])
+  labs
+}
+
+# Each node shows its average finishing position, number of horses and share
+# of the training set.
+node_counts <- function(x, labs, digits, varlen) {
+  fr <- x$frame
+  sprintf("%.2f\nn = %s\n%.1f%%", fr$yval, format(fr$n, big.mark = ",", trim = TRUE),
+          100 * fr$n / fr$n[1])
+}
+
+plot_tree <- function(tree, main = NULL) {
+  rpart.plot(tree, type = 2, digits = 3, roundint = FALSE,
+             node.fun = node_counts, split.fun = shorten_factor_splits,
+             box.palette = c("#cde2fb", "#86b6ef", "#3987e5"),
+             shadow.col = 0, branch.lty = 1, cex = 0.8, split.cex = 1.05,
+             main = main, col.main = "#0b0b0b")
+}
+
+plot_depth <- 3
+```
+
+```{r, fig.width = 11, fig.height = 5.5}
+full_tree_top <- top_of_tree(full_tree, tree_nodes, plot_depth)
+plot_tree(full_tree_top, "Top of the fully grown tree")
+```
+
+### Split-based feature importance
+
+Each split lowers the squared error of the node it splits. Adding up that drop for every split on a feature gives the feature's importance. Only primary splits are counted. rpart's own `variable.importance` also credits surrogate splits, which this tree does not have.
+
+A fully grown tree keeps splitting until it fits the training data perfectly, so much of its total error reduction is fitting noise deep in the tree. Numeric features with many distinct values, such as `odds` and `horse_weight_kg`, can absorb a lot of that noise. To show this, importance is computed both over the whole tree and over the top four levels only, where the splits are driven by real patterns.
+
+```{r}
+importance <- split_importance(tree_nodes)
+importance_table(importance)
+```
+
+```{r, fig.width = 8, fig.height = 6}
+plot_importance(importance, "Primary splits only, regression tree on finishing position")
+```
+
+## A Tree Without the Betting Market
+
+`odds` and `fav` sum up what bettors believe about every horse in the race, so they already contain much of what the other features say. That is why they take over the first tree. Growing the same tree without them shows how much the remaining features can tell us by themselves, and which ones carry it. This tree is grown with the same settings and is also cached.
+
+```{r no-market-tree, cache = TRUE}
+market_cols <- c("odds", "fav")
+train_no_market <- train %>% select(-all_of(market_cols))
+
+no_market_tree <- rpart(label_pos ~ ., data = train_no_market, method = "anova",
+                        control = rpart.control(cp = 0, minsplit = 2, minbucket = 1, xval = 0,
+                                                maxdepth = 30, maxcompete = 0, maxsurrogate = 0))
+
+no_market_nodes <- tree_node_table(no_market_tree)
+c(nodes = nrow(no_market_nodes),
+  leaves = sum(no_market_nodes$var == "<leaf>"),
+  max_depth = max(no_market_nodes$depth))
+```
+
+### The top of the tree
+
+Splits on `jockey` send a group of jockeys left and the rest right. Which jockeys fall in each group can be listed with `labels(no_market_top, pretty = 0)`.
+
+```{r, fig.width = 11, fig.height = 5.5}
+no_market_top <- top_of_tree(no_market_tree, no_market_nodes, plot_depth)
+plot_tree(no_market_top, "Top of the fully grown tree without odds or favourite rank")
+```
+
+### Split-based feature importance
+
+```{r}
+no_market_importance <- split_importance(no_market_nodes)
+importance_table(no_market_importance)
+```
+
+```{r, fig.width = 8, fig.height = 6}
+plot_importance(no_market_importance,
+                "Primary splits only, regression tree without odds or favourite rank")
+```
+
+## Random Forest
+
+A random forest averages many trees, each grown on a random sample of the horses and choosing from a random subset of features at every split. We use `ranger`, which grows trees in parallel on several cores. On this machine (an M4 Max with 10 performance cores) 10 threads ran about 7 times faster than 1, and 14 threads was slower than 10 because the 4 slower efficiency cores held the others back.
+
+Settings, based on benchmarks on this training set:
+
+- Each tree is grown on a random 20% of the training horses, drawn without replacement (`sample.fraction = 0.2`). Trees are about twice as fast and the forest is no less accurate.
+- Leaves hold at least `min.node.size` horses. Small leaves made the forest slower, much larger in memory (348 MB for 20 trees with leaves of 5) and less accurate, so the leaf size is chosen from 50, 100, 200 and 400.
+- That choice uses the out-of-bag error: each horse is scored only by the trees that did not see it, so the forest can be tuned without touching the test races.
+- `jockey` is split by ordering the jockeys by their average finishing position (`respect.unordered.factors = "order"`). Missing values are handled by ranger itself.
+- Feature importance is measured by permutation: how much the out-of-bag error rises when one feature's values are shuffled. ranger's faster impurity importance credits `jockey` with about half of the forest's importance even when odds are included, because a factor with 190 levels can always find a split that fits noise. Permutation importance, ranger's bias-corrected impurity importance and `xgboost` all put it nearer 2–6%.
+
+Permutation importance takes about 4 minutes per forest, so the chunk takes about 9 minutes and is cached.
+
+```{r forests, cache = TRUE}
+market_cols <- c("odds", "fav")
+feature_sets <- list(
+  "With odds"    = setdiff(names(train), "label_pos"),
+  "Without odds" = setdiff(names(train), c("label_pos", market_cols))
+)
+
+fit_forest <- function(features, node_sizes = c(50, 100, 200, 400), num.trees = 500) {
+  forest <- function(trees, node_size, importance = "none") {
+    ranger(reformulate(features, "label_pos"), data = train,
+           num.trees = trees, min.node.size = node_size,
+           sample.fraction = 0.2, replace = FALSE,
+           respect.unordered.factors = "order", importance = importance,
+           num.threads = 10, seed = 4135, verbose = FALSE)
+  }
+  tuning <- purrr::map_dfr(node_sizes, function(node_size) {
+    tibble(min.node.size = node_size,
+           oob_rmse = sqrt(forest(100, node_size)$prediction.error))
+  })
+  best <- tuning$min.node.size[which.min(tuning$oob_rmse)]
+  list(tuning = tuning, model = forest(num.trees, best, importance = "permutation"))
+}
+
+forests <- purrr::map(feature_sets, fit_forest)
+```
+
+Out-of-bag error for each leaf size, using 100-tree forests. The final 500-tree forest uses the leaf size with the lowest error.
+
+```{r}
+purrr::imap_dfr(forests, ~ mutate(.x$tuning, features = .y)) %>%
+  tidyr::pivot_wider(names_from = features, values_from = oob_rmse,
+                     names_prefix = "OOB RMSE, ")
+```
+
+## Gradient Boosting
+
+Gradient boosting grows trees one after another, each correcting the errors of the trees so far, so unlike a forest it cannot grow its trees in parallel. We use `xgboost` with histogram-based splitting (`tree_method = "hist"`), which bins each feature once and makes every split fast. `xgboost` can use several threads within each tree, but the CRAN build for macOS is compiled without OpenMP, so it runs on one core here whatever `nthread` is set to. It is still fast: a 200-round model on the full training set took about 18 seconds in benchmarks.
+
+The number of boosting rounds is chosen by early stopping. The model is trained on 1998–2011 and checked after every round on the 2012–2013 races, and training stops once that error has not improved for 50 rounds. The model is then refit on all of 1998–2013 with the chosen number of rounds. This keeps the 2014–2016 test races out of every modelling choice. Factors such as `jockey` are passed to `xgboost` directly as categorical features.
+
+```{r boosting, cache = TRUE}
+fit_part   <- model_data %>% filter(race_year <= 2011)
+valid_part <- model_data %>% filter(race_year %in% 2012:2013)
+
+boost_params <- list(objective = "reg:squarederror", tree_method = "hist",
+                     eta = 0.05, max_depth = 6, min_child_weight = 50,
+                     subsample = 0.8, colsample_bytree = 0.8, nthread = 10)
+
+fit_boost <- function(features) {
+  to_dmatrix <- function(df) xgb.DMatrix(df[features], label = df$label_pos)
+  set.seed(4135)
+  tuned <- xgb.train(boost_params, to_dmatrix(fit_part), nrounds = 3000,
+                     evals = list(validation = to_dmatrix(valid_part)),
+                     early_stopping_rounds = 50, verbose = 0)
+  best_rounds <- xgb.attr(tuned, "best_iteration")
+  set.seed(4135)
+  list(best_rounds = best_rounds,
+       valid_rmse = min(attributes(tuned)$evaluation_log$validation_rmse),
+       features = features,
+       model = xgb.train(boost_params, to_dmatrix(train), nrounds = best_rounds, verbose = 0))
+}
+
+boosts <- purrr::map(feature_sets, fit_boost)
+```
+
+```{r}
+purrr::imap_dfr(boosts, ~ tibble(features = .y, rounds = .x$best_rounds,
+                                 validation_rmse = .x$valid_rmse))
+```
+
+## Feature Importance Across Models
+
+For the forest, importance is how much the out-of-bag error rises when a feature is shuffled (permutation importance). For `xgboost` it is gain: how much each feature's splits lowered the squared error, summed over all trees, as for the single trees. Both are shown as shares of the model's total; the rare slightly negative permutation values, where shuffling a feature made no difference, are set to zero. Because they average over hundreds of trees, and the forest's measure uses horses its trees did not see, these are a more reliable guide than the fully grown tree.
+
+```{r, fig.width = 10, fig.height = 6}
+forest_importance <- purrr::imap_dfr(forests, function(f, features) {
+  imp <- pmax(f$model$variable.importance, 0)
+  tibble(model = "Random forest", features = features,
+         feature = names(imp), share = imp / sum(imp))
+})
+boost_importance <- purrr::imap_dfr(boosts, function(b, features) {
+  imp <- xgb.importance(model = b$model)
+  tibble(model = "Gradient boosting", features = features,
+         feature = imp$Feature, share = imp$Gain / sum(imp$Gain))
+})
+ensemble_importance <- bind_rows(forest_importance, boost_importance)
+
+feature_order <- ensemble_importance %>%
+  group_by(feature) %>%
+  summarise(share = mean(share)) %>%
+  arrange(share) %>%
+  pull(feature)
+
+ggplot(ensemble_importance,
+       aes(share, factor(feature, levels = feature_order), fill = model)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  facet_wrap(~ features, scales = "free_x") +
+  scale_x_continuous(labels = scales::label_percent(),
+                     expand = expansion(mult = c(0, 0.05))) +
+  scale_fill_manual(values = c("Random forest" = "#2a78d6", "Gradient boosting" = "#eb6834"),
+                    name = NULL) +
+  labs(title = "Feature importance in the random forest and gradient boosting models",
+       subtitle = "Random forest permutation importance and xgboost gain, as shares of each model's total",
+       x = "Share of the model's total importance", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(),
+        panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(colour = "#e1e0d9", linewidth = 0.3),
+        axis.text = element_text(colour = "#52514e"),
+        strip.text = element_text(colour = "#0b0b0b", face = "bold", hjust = 0),
+        plot.title = element_text(colour = "#0b0b0b", face = "bold"),
+        plot.subtitle = element_text(colour = "#52514e"),
+        plot.title.position = "plot",
+        legend.position = "top", legend.justification = "left")
+```
+
+## How Well Do the Models Predict?
+
+A fully grown tree fits its training data almost perfectly, but those tiny leaves rarely carry over to new races. Below, every model is compared on the test races (2014–2016), along with always guessing the training-set average position. Training error for the forest is measured on horses its trees did see, so it is lower than its out-of-bag error.
+
+```{r}
+rmse <- function(pred, actual) sqrt(mean((pred - actual)^2))
+score <- function(model, train_pred, test_pred) {
+  tibble(model = model,
+         train_rmse = rmse(train_pred, train$label_pos),
+         test_rmse = rmse(test_pred, test$label_pos))
+}
+
+tree_models <- list(
+  "With odds: tree cut at depth 3"    = full_tree_top,
+  "With odds: fully grown tree"       = full_tree,
+  "Without odds: tree cut at depth 3" = no_market_top,
+  "Without odds: fully grown tree"    = no_market_tree
+)
+
+model_scores <- bind_rows(
+  score("Training-set average", mean(train$label_pos), mean(train$label_pos)),
+  purrr::imap_dfr(tree_models, function(tree, name) {
+    score(name, predict_tree(tree, train), predict_tree(tree, test))
+  }),
+  purrr::imap_dfr(forests, function(f, features) {
+    score(paste0(features, ": random forest"),
+          predict(f$model, train, num.threads = 10)$predictions,
+          predict(f$model, test, num.threads = 10)$predictions)
+  }),
+  purrr::imap_dfr(boosts, function(b, features) {
+    score(paste0(features, ": gradient boosting"),
+          predict(b$model, xgb.DMatrix(train[b$features])),
+          predict(b$model, xgb.DMatrix(test[b$features])))
+  })
+)
+model_scores %>% arrange(test_rmse)
+```
